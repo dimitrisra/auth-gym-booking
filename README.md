@@ -55,7 +55,7 @@ The script exits with code `0` if at least one day was booked, `1` if none, and 
 ### Running it automatically every week
 
 - **Windows (Task Scheduler):** create a weekly task (e.g. when booking for next week opens) with
-  program `python` and arguments `C:\path	o\gym_booking.py --headless`.
+  program `python` and arguments `C:\path\to\gym_booking.py --headless`.
 - **macOS / Linux (cron):** `0 9 * * 5 cd /path/to/repo && python3 gym_booking.py --headless`
 
 ## Preferred time slots
