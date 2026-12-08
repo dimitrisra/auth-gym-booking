@@ -1,4 +1,6 @@
+import argparse
 import os
+import sys
 import time
 import logging
 import datetime
@@ -32,13 +34,24 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 BASE_URL = "https://gym.auth.gr/reservations/"
 PREFERRED_TIMES = ["12:00", "14:30", "15:30", "16:30", "17:30", "18:30"]
 
+# The portal's calendar uses English aria-labels ("March 3, 2026"). Spelled out
+# here so the script works the same whatever the computer's language/locale is.
+MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July",
+             "August", "September", "October", "November", "December"]
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri"]
 
-def get_next_week_workdays() -> list[datetime.date]:
-    """Returns Monday–Friday of the next calendar week."""
+
+def date_label(d: datetime.date) -> str:
+    return f"{MONTHS_EN[d.month - 1]} {d.day}, {d.year}"
+
+
+def get_next_week_workdays(days: list[str] | None = None) -> list[datetime.date]:
+    """Returns the chosen weekdays (default Monday–Friday) of the next calendar week."""
     today = datetime.date.today()
     days_until_monday = (7 - today.weekday()) % 7 or 7
     next_monday = today + datetime.timedelta(days=days_until_monday)
-    return [next_monday + datetime.timedelta(days=i) for i in range(5)]
+    wanted = days or WEEKDAYS
+    return [next_monday + datetime.timedelta(days=WEEKDAYS.index(d)) for d in wanted]
 
 
 # ==========================================
@@ -80,13 +93,18 @@ def wait_and_click(driver, by, locator, timeout: int = 10):
     return element
 
 
-def build_driver() -> webdriver.Chrome:
+def build_driver(headless: bool) -> webdriver.Chrome:
+    """Starts Chrome. Selenium (4.11+) downloads the matching ChromeDriver itself."""
     options = Options()
-    options.add_experimental_option("detach", True)
-    # Uncomment for Brave:
-    # options.binary_location = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
-    # Uncomment to run headless:
-    # options.add_argument("--headless=new")
+    if headless:
+        options.add_argument("--headless=new")
+        options.add_argument("--window-size=1280,900")
+    else:
+        # Keep the window open afterwards so you can check the bookings.
+        options.add_experimental_option("detach", True)
+    browser = os.getenv("BROWSER_PATH")  # e.g. Brave's brave.exe
+    if browser:
+        options.binary_location = browser
     return webdriver.Chrome(options=options)
 
 
@@ -116,7 +134,14 @@ def login(driver) -> None:
     password_field.send_keys(Keys.RETURN)
 
     log.info("Login submitted — waiting for redirect…")
-    time.sleep(3)
+    try:
+        WebDriverWait(driver, 20).until(EC.staleness_of(password_field))
+    except Exception:
+        raise RuntimeError(
+            "Login did not go through (wrong AUTH_USERNAME/AUTH_PASSWORD, "
+            "or the login page changed)."
+        )
+    time.sleep(2)
 
 
 def open_court_reservations(driver) -> None:
@@ -150,7 +175,7 @@ def select_fitness_center(driver) -> None:
 
 def select_date(driver, target_date: datetime.date) -> bool:
     """Clicks the target date on the calendar. Returns False if unavailable."""
-    label = f"{target_date.strftime('%B')} {target_date.day}, {target_date.year}"
+    label = date_label(target_date)
     try:
         wait_and_click(driver, By.XPATH, f"//span[@aria-label='{label}']", timeout=5)
         log.info("Date selected: %s", label)
@@ -160,12 +185,12 @@ def select_date(driver, target_date: datetime.date) -> bool:
         return False
 
 
-def select_time_slot(driver) -> tuple[bool, str]:
+def select_time_slot(driver, times: list[str]) -> tuple[bool, str]:
     """
-    Iterates through PREFERRED_TIMES and picks the first available slot.
+    Iterates through the preferred times and picks the first available slot.
     Returns (success, selected_time_str).
     """
-    for time_str in PREFERRED_TIMES:
+    for time_str in times:
         log.info("  Checking slot %s…", time_str)
         try:
             time_element = WebDriverWait(driver, 2).until(
@@ -188,7 +213,7 @@ def select_time_slot(driver) -> tuple[bool, str]:
     return False, ""
 
 
-def finalize_booking(driver) -> None:
+def finalize_booking(driver, dry_run: bool) -> None:
     """Clicks through Personal Details → Overview → Book Now."""
     wait_and_click(driver, By.ID, "details-step")
     log.info("Personal Details step passed.")
@@ -196,6 +221,9 @@ def finalize_booking(driver) -> None:
     wait_and_click(driver, By.ID, "overview-step")
     log.info("Overview step passed.")
 
+    if dry_run:
+        log.info("Dry run — stopping before 'Book Now'.")
+        return
     time.sleep(2)
     wait_and_click(driver, By.ID, "booking-step")
     log.info("Booking confirmed!")
@@ -220,62 +248,105 @@ def reset_to_reservations(driver) -> None:
 # Main orchestration
 # ==========================================
 
-def book_week(driver) -> None:
-    """Books the Fitness Center for every workday of the next week."""
+def book_week(driver, days: list[str] | None, times: list[str], dry_run: bool) -> tuple[list[str], list[str]]:
+    """Books the Fitness Center for each chosen day of next week. Returns (booked, failed)."""
     open_court_reservations(driver)
-    workdays = get_next_week_workdays()
+    workdays = get_next_week_workdays(days)
+    booked: list[str] = []
+    failed: list[str] = []
 
     log.info("=== Starting batch booking for %d days ===", len(workdays))
 
     for target_date in workdays:
-        label = f"{target_date.strftime('%B')} {target_date.day}, {target_date.year}"
+        label = date_label(target_date)
         log.info("--- Booking: %s ---", label)
 
         try:
             select_fitness_center(driver)
 
             if not select_date(driver, target_date):
+                failed.append(f"{label}: date not available")
                 reset_to_reservations(driver)
                 continue
 
-            success, chosen_time = select_time_slot(driver)
+            success, chosen_time = select_time_slot(driver, times)
             if not success:
                 log.error("No preferred slots available for %s — skipping.", label)
+                failed.append(f"{label}: no free slot")
                 reset_to_reservations(driver)
                 continue
 
-            finalize_booking(driver)
+            finalize_booking(driver, dry_run)
+            booked.append(f"{label} {chosen_time}")
 
-            send_telegram_message(
-                f"✅ Gym Booking Confirmed!\n"
-                f"📅 Date: {label}\n"
-                f"⏰ Time: {chosen_time}\n"
-                f"🏋️ Room: Fitness Center"
-            )
+            if not dry_run:
+                send_telegram_message(
+                    f"✅ Gym Booking Confirmed!\n"
+                    f"📅 Date: {label}\n"
+                    f"⏰ Time: {chosen_time}\n"
+                    f"🏋️ Room: Fitness Center"
+                )
 
             time.sleep(3)
             reset_to_reservations(driver)
 
         except Exception as e:
             log.error("Unexpected error on %s: %s — resetting session.", label, e)
+            failed.append(f"{label}: error")
             driver.get(BASE_URL)
             time.sleep(3)
 
+    return booked, failed
 
-def main() -> None:
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Book the AUTH gym Fitness Center for next week.")
+    p.add_argument("--headless", action="store_true",
+                   help="run without a visible browser window (for scheduled runs)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="go through every step but do not press 'Book Now'")
+    p.add_argument("--days", default=",".join(WEEKDAYS),
+                   help="comma-separated weekdays to book, e.g. mon,wed,fri (default: all)")
+    p.add_argument("--times", default=",".join(PREFERRED_TIMES),
+                   help="comma-separated preferred times in order, e.g. 17:30,18:30")
+    a = p.parse_args()
+    a.days = [d.strip().lower() for d in a.days.split(",") if d.strip()]
+    bad = [d for d in a.days if d not in WEEKDAYS]
+    if bad:
+        p.error(f"unknown day(s): {', '.join(bad)} — use {', '.join(WEEKDAYS)}")
+    a.times = [t.strip() for t in a.times.split(",") if t.strip()]
+    return a
+
+
+def main() -> int:
+    args = parse_args()
     if not USERNAME or not PASSWORD:
         log.error("Missing AUTH_USERNAME or AUTH_PASSWORD in .env — aborting.")
-        return
+        return 2
 
-    log.info("Automation started.")
-    driver = build_driver()
+    log.info("Automation started%s.", " (dry run)" if args.dry_run else "")
+    driver = build_driver(args.headless)
+    booked: list[str] = []
+    failed: list[str] = []
 
     try:
         login(driver)
-        book_week(driver)
+        booked, failed = book_week(driver, args.days, args.times, args.dry_run)
+    except Exception as e:
+        log.error("%s", e)
+        failed.append(str(e))
     finally:
-        log.info("Execution complete. Browser session will remain open.")
+        if args.headless:
+            driver.quit()
+        log.info("Execution complete.")
+
+    log.info("Booked: %s", ", ".join(booked) or "none")
+    if failed:
+        log.warning("Not booked: %s", "; ".join(failed))
+        if not args.dry_run:
+            send_telegram_message("⚠️ Gym booking — not booked:\n" + "\n".join(failed))
+    return 0 if booked else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
